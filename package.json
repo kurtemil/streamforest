@@ -8,7 +8,7 @@
     "dev:pages": "wrangler pages dev --proxy 5173",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
-    "test": "vitest run",
+    "test": "node scripts/sql-plan.mjs && vitest run",
     "test:e2e": "playwright test --grep-invert @probe",
     "test:e2e:phone": "playwright test --project=iphone-webkit --grep-invert @probe",
     "probe:hls": "node tools/hls-probe.mjs",
