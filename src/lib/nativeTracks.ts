@@ -10,11 +10,11 @@ import type { NativeSession, NativeTrack } from '@/services/nativePlayer'
 
 /**
  * mpv's subtitle size (its unit is the height of a 720-line screen) for each of the
- * profile's four sizes. A notch above what the page draws for the same setting on the
- * projector (36 px is 24 here): mpv draws outlined letters on the picture, the page a
- * dark box behind them, and the outlined ones read smaller from the sofa.
+ * profile's four sizes. The middle one is mpv's own 38, which is what was on the
+ * screen in the trial on 2026-12-29 and read well from the sofa; the others step
+ * from it as the page's sizes step from theirs.
  */
-export const NATIVE_SUB_FONT_SIZE: Record<SubtitleSize, number> = { s: 28, m: 34, l: 42, xl: 50 }
+export const NATIVE_SUB_FONT_SIZE: Record<SubtitleSize, number> = { s: 30, m: 38, l: 46, xl: 54 }
 
 export interface NamedTrack { id: number; name: string }
 
