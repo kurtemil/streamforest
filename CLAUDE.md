@@ -434,7 +434,7 @@ compositor). Its container lives in the `hemma` repo, `bio/kiosk/`, and opens
   audio and subtitle track, a seek in a second and a half, subtitles drawn by the
   player, no ffmpeg and no tunnel. Three parts:
   - **The service**, `hemma/bio/kiosk/spelare.mjs`, runs in the kiosk container on
-    `127.0.0.1:8790` and starts one mpv per film in cage's Wayland session, on top of
+    `127.0.0.1:8970` and starts one mpv per film in cage's Wayland session, on top of
     the page. `GET /state`, `POST /play`, `/command`, `/stop`
     (`services/nativePlayer.ts`; `PROTOCOL` must match on both sides). It only does
     what it is told. Everything that is a rule lives here in `NativePlayer`: where the

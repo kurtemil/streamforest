@@ -2,13 +2,13 @@ import type { Page } from '@playwright/test'
 import { test, expect, stayOffline } from './fixtures'
 
 // The basement kiosk plays in mpv, started beside the page by a small service on
-// 127.0.0.1:8790 (hemma/bio/kiosk/spelare.mjs). The page decides everything and the
+// 127.0.0.1:8970 (hemma/bio/kiosk/spelare.mjs). The page decides everything and the
 // service only does it, so what is tested here is the page: what it asks mpv for, and
 // that the phone's remote reaches it. The service is played by this file.
 
 const M3U = 'http://iptv.krutofv.se/get.php?username=user1&password=pw1&type=m3u_plus'
 const PROXY = 'http://localhost:8787'
-const SERVICE = 'http://127.0.0.1:8790'
+const SERVICE = 'http://127.0.0.1:8970'
 const DURATION = 1448
 
 const ep = (n: number) => ({

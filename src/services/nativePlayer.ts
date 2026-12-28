@@ -12,7 +12,7 @@
 // and neither has a laptop that opens `?kiosk=`; there the answer is "not here" and
 // the players in the page are used, as before 2026-12-29.
 
-const BASE = ((import.meta.env.VITE_NATIVE_PLAYER_URL as string | undefined) ?? 'http://127.0.0.1:8790').replace(/\/+$/, '')
+const BASE = ((import.meta.env.VITE_NATIVE_PLAYER_URL as string | undefined) ?? 'http://127.0.0.1:8970').replace(/\/+$/, '')
 /** The protocol this page speaks. A service that answers another number is left alone. */
 const PROTOCOL = 1
 
