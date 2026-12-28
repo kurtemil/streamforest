@@ -13,7 +13,7 @@ import {
 } from '@/services/jellyfin'
 import {
   nativeCommand, nativePlay, nativeState, nativeStop,
-  type NativeCommand, type NativePlay, type NativeSession,
+  type NativeCommand, type NativePlay, type NativeSession, type NativeTrack,
 } from '@/services/nativePlayer'
 import { clearPlayerBridge, markPlayerFailed, setPlayerBridge, type BridgeTracks } from '@/lib/playerBridge'
 import { isHeld } from '@/lib/kioskHold'
@@ -208,6 +208,8 @@ function useNativeIptv(ui: Ui, onUnavailable: () => void): boolean {
     /** What somebody chose from the phone, kept when mpv is started again. Undefined: nothing yet. */
     let audioChoice: number | undefined
     let subtitleChoice: number | undefined
+    /** The film's subtitle tracks, kept after mpv is gone: a choice is a number in them. */
+    let lastSubs: NativeTrack[] = []
     let retries = { at: -1, n: 0 }
     let seenPosition = -1
     let movedAt = Date.now()
@@ -233,7 +235,11 @@ function useNativeIptv(ui: Ui, onUnavailable: () => void): boolean {
 
     const begin = (at: number) => {
       const prefs = usePlaybackPrefsStore.getState()
-      const audio = prefs.getTitlePrefs(profileId, titleKey).audioLang || prefs.getPrefs(profileId).preferredAudioLang
+      const remembered = prefs.getTitlePrefs(profileId, titleKey)
+      const audio = remembered.audioLang || prefs.getPrefs(profileId).preferredAudioLang
+      // What was chosen from the phone in this film goes with it when mpv is started again.
+      const chosenSub = subtitleChoice === undefined ? undefined : lastSubs.find((x) => x.id === subtitleChoice)?.lang ?? ''
+      const subtitle = chosenSub ?? (remembered.subtitleLang || prefs.getPrefs(profileId).preferredSubtitleLang)
       watch?.close(false)
       keeper.reset()
       tracksGiven = false
@@ -246,6 +252,7 @@ function useNativeIptv(ui: Ui, onUnavailable: () => void): boolean {
         // The language is given to mpv before the film opens, so it never starts in
         // the file's first language and changes: Gabby's Dollhouse in Danish, 2026-10-23.
         alang: langCodes(audio),
+        slang: langCodes(subtitle),
         subFontSize: NATIVE_SUB_FONT_SIZE[prefs.getPrefs(profileId).subtitleSize],
         title,
       }, {
@@ -260,8 +267,13 @@ function useNativeIptv(ui: Ui, onUnavailable: () => void): boolean {
       })
     }
 
-    /** mpv starts with no subtitle and the audio its `--alang` found. The rest is decided here. */
+    /**
+     * mpv starts with the tracks its `--alang` and `--slang` found, which is nearly
+     * always the right ones. The rest is decided here: a language that is only in a
+     * track's title, a full track before a forced one, a track chosen from the phone.
+     */
     const giveTracks = (s: NativeSession) => {
+      lastSubs = s.subs
       const prefs = usePlaybackPrefsStore.getState()
       const title = prefs.getTitlePrefs(profileId, titleKey)
       const profile = prefs.getPrefs(profileId)
@@ -610,11 +622,18 @@ function useNativeHome(ui: Ui, onUnavailable: () => void): boolean {
       }
       if (disposed) return
       const prefs = usePlaybackPrefsStore.getState()
+      const remembered = prefs.getTitlePrefs(profileId, titleKey)
+      // The language pickHomeSubtitle will choose from, when it gets to see the tracks.
+      const picked = choices.current.subtitle
+      const subtitle = picked !== undefined
+        ? picked?.lang ?? ''
+        : remembered.subtitleLang === SUBTITLES_OFF ? '' : remembered.subtitleLang || prefs.getPrefs(profileId).preferredSubtitleLang
       trace('native-start', { source: 'home', at: Math.round(startAt), part: cursor.part })
       watch = watchNative({
         id, url: source.url, via: 'direct', start: startAt, paused: wantPaused,
         // Home films start in the file's own language unless another was chosen for this film.
-        alang: langCodes(choices.current.audioLang ?? prefs.getTitlePrefs(profileId, titleKey).audioLang),
+        alang: langCodes(choices.current.audioLang ?? remembered.audioLang),
+        slang: langCodes(subtitle),
         subFontSize: NATIVE_SUB_FONT_SIZE[prefs.getPrefs(profileId).subtitleSize],
         title: film.name,
         // Subtitle files that lie beside the film are not in the file mpv is given.

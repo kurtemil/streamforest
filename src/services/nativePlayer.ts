@@ -66,6 +66,13 @@ export interface NativePlay {
   live?: boolean
   /** Language codes for the audio track to start with, best first. */
   alang?: string[]
+  /**
+   * The same for the subtitle to start with. None: no subtitle. Chosen before the film
+   * opens because a switch afterwards makes mpv read the stream again from further
+   * back, and the provider sends at 1.6 times the film's pace: five seconds of
+   * standing still at the start of every film (2026-12-29).
+   */
+  slang?: string[]
   subFontSize?: number
   title?: string
   /** Subtitle files beside the film. */

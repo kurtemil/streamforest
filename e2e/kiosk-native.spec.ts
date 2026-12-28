@@ -16,7 +16,7 @@ const ep = (n: number) => ({
   type: 'series', groupTitle: 'Kids', showName: "Gabby's Dollhouse", season: 1, episode: n,
 })
 
-interface Play { id: string; url: string; via: string; start?: number; paused?: boolean; alang?: string[] }
+interface Play { id: string; url: string; via: string; start?: number; paused?: boolean; alang?: string[]; slang?: string[] }
 interface Command { id: string; cmd: string; value?: unknown }
 
 const TRACKS = {
@@ -138,6 +138,7 @@ test('the basement kiosk plays in mpv, and the remote reaches it', async ({ page
   expect(mpv.plays[0]).toMatchObject({ url: 'http://iptv.krutofv.se/series/user1/pw1/1.mkv', via: 'proxy', start: 0, paused: false })
   // The profile's audio language, before the film opens.
   expect(mpv.plays[0].alang).toContain('swe')
+  expect(mpv.plays[0].slang).toContain('swe')
   // And its subtitles, once mpv has read which there are.
   await expect.poll(() => mpv.commands.find((c) => c.cmd === 'subtitle')?.value, { timeout: 10_000 }).toBe(2)
   await expect.poll(() => statuses.at(-1)?.state, { timeout: 10_000 }).toBe('playing')
