@@ -131,6 +131,10 @@ export function VideoPlayer() {
   // The proxy sends VTT NOTE keepalives every ~20 s during silent stretches so
   // this should only fire on genuine proxy failure, not subtitle gaps.
   const SUBTITLE_STALL_MS = 300_000
+  // How long parsed cues may wait before they are put in state, see attachSubtitleTrack.
+  const SUBTITLE_PUSH_MS = 250
+  // A film that has stood still this long in the middle is given a new stream.
+  const STALL_RESTART_MS = 15_000
   const [isBuffering, setIsBuffering] = useState(true)
   const [showControls, setShowControls] = useState(true)
   const [duration, setDuration] = useState(0)
@@ -176,6 +180,10 @@ export function VideoPlayer() {
   const lastRemotePushRef = useRef(0)
   const sawFirstFrameRef = useRef(false)
   const stallStartedRef = useRef<number | null>(null)
+  // The text of an error that is only a notice ("Reconnecting 1/3"), see markPlayerFailed.
+  const passingErrorRef = useRef<string | null>(null)
+  // True from the moment a new item loads until its own subtitle list is in state.
+  const subtitleListStaleRef = useRef(false)
 
   const attemptPlay = useCallback((video: HTMLVideoElement, phase: string) => {
     safePlay(video, phase).then((outcome) => {
@@ -366,6 +374,7 @@ export function VideoPlayer() {
 
     let lastByteAt = Date.now()
     let stalled = false
+    let pushTimer: ReturnType<typeof setTimeout> | null = null
     const stallTimer = setInterval(() => {
       if (Date.now() - lastByteAt > SUBTITLE_STALL_MS) {
         stalled = true
@@ -388,6 +397,31 @@ export function VideoPlayer() {
       let gotFirst = false
       const pending: { start: number; end: number; text: string }[] = []
 
+      // Cues go on screen within a quarter of a second of arriving. They used to wait
+      // until twenty had gathered, which suits a cached file that arrives whole. A
+      // playing film's subtitles come from the stream itself, a cue at a time and only
+      // a little ahead of the picture, so a line waited for nineteen more: it showed
+      // late or not at all, by an amount that followed how much was being said.
+      const push = () => {
+        pushTimer = null
+        if (ctrl.signal.aborted || pending.length === 0) return
+        const batch = pending.splice(0)
+        if (!gotFirst) {
+          gotFirst = true
+          setLoadingSubtitle((cur) => (cur === streamIndex ? null : cur))
+          logDiagnostic('subtitle-first-cues', {
+            streamIndex,
+            firstCueStart: batch[0]?.start,
+            firstCueEnd: batch[0]?.end,
+            cueCount: batch.length,
+            playbackOffset: playbackOffsetRef.current,
+            videoCurrentTime: videoRef.current?.currentTime ?? -1,
+            isIos: IS_IOS,
+          })
+        }
+        setParsedSubtitles(prev => [...prev, ...batch])
+      }
+
       const flush = (final: boolean) => {
         let idx
         while ((idx = buffer.indexOf('\n\n')) >= 0) {
@@ -404,22 +438,12 @@ export function VideoPlayer() {
           if (cue) { pending.push({ start: cue.startTime, end: cue.endTime, text: cue.text }); cueCount++ }
           buffer = ''
         }
-        if ((!gotFirst && pending.length >= 1) || (gotFirst && pending.length >= 20) || (final && pending.length > 0)) {
-          const batch = pending.splice(0)
-          if (!gotFirst) {
-            gotFirst = true
-            setLoadingSubtitle((cur) => (cur === streamIndex ? null : cur))
-            logDiagnostic('subtitle-first-cues', {
-              streamIndex,
-              firstCueStart: batch[0]?.start,
-              firstCueEnd: batch[0]?.end,
-              cueCount: batch.length,
-              playbackOffset: playbackOffsetRef.current,
-              videoCurrentTime: videoRef.current?.currentTime ?? -1,
-              isIos: IS_IOS,
-            })
-          }
-          setParsedSubtitles(prev => [...prev, ...batch])
+        if (pending.length === 0) return
+        if (!gotFirst || final) {
+          if (pushTimer) clearTimeout(pushTimer)
+          push()
+        } else if (!pushTimer) {
+          pushTimer = setTimeout(push, SUBTITLE_PUSH_MS)
         }
       }
 
@@ -444,6 +468,7 @@ export function VideoPlayer() {
       setActiveSubtitle(-1)
     } finally {
       clearInterval(stallTimer)
+      if (pushTimer) clearTimeout(pushTimer)
       setLoadingSubtitle((cur) => (cur === streamIndex ? null : cur))
     }
   }, [current, detachSubtitleTrack, flashSubtitleNotice])
@@ -656,6 +681,7 @@ export function VideoPlayer() {
     setSubtitleTracks([])
     setActiveSubtitle(-1)
     activeSubtitleRef.current = -1
+    subtitleListStaleRef.current = true
     audioStreamIndexRef.current = null
     proxyModeRef.current = null
     videoCodecRef.current = null
@@ -1093,16 +1119,54 @@ export function VideoPlayer() {
     // Capture reference once here only for addEventListener/removeEventListener symmetry.
     const nativeAudioTracks = (video as VideoWithAudioTracks).audioTracks
 
+    // A film that stands still in the middle gets a new stream from where it stands.
+    // The browser has its own ways out of a lost response (`error`, `ended`), and both
+    // are handled further down, but a connection that neither closes nor delivers
+    // leaves it waiting for good: what somebody in the sofa does then is close the
+    // film and open it again. Not at the start of a stream (the proxy answers for
+    // that within 20 s), not while paused, and at most three times at one place.
+    let stallRestartTimer: ReturnType<typeof setTimeout> | null = null
+    const clearStallRestart = () => {
+      if (stallRestartTimer) clearTimeout(stallRestartTimer)
+      stallRestartTimer = null
+    }
+    const armStallRestart = () => {
+      if (stallRestartTimer || IS_IOS || !current || current.type === 'live') return
+      if (!isTranscodedRef.current || video.currentTime < 0.5) return
+      stallRestartTimer = setTimeout(() => {
+        stallRestartTimer = null
+        if (stallStartedRef.current === null || video.paused || video.ended || video.error) return
+        if (usePlayerStore.getState().current !== current) return
+        const realPos = playbackOffsetRef.current + video.currentTime
+        const last = endResumeRef.current
+        const tries = realPos > last.at + 10 ? 0 : last.tries
+        if (tries >= 3) return
+        endResumeRef.current = { at: realPos, tries: tries + 1 }
+        void wasDisplaced().then((displaced) => {
+          if (usePlayerStore.getState().current !== current) return
+          if (displaced) {
+            trace('displaced', { realPosition: Number(realPos.toFixed(1)) })
+            setError(t('player.errDisplaced'))
+            return
+          }
+          trace('stall-restart', { realPosition: Number(realPos.toFixed(1)), tries: tries + 1, ...mediaSnapshot(video) })
+          seekToRef.current(realPos, true)
+        })
+      }, STALL_RESTART_MS)
+    }
+
     const onWaiting  = () => {
       setIsBuffering(true)
       if (stallStartedRef.current === null) {
         stallStartedRef.current = Date.now()
         trace('stall-start', mediaSnapshot(video))
       }
+      armStallRestart()
     }
     const onCanPlay  = () => setIsBuffering(false)
     const onPlaying  = () => {
       setIsBuffering(false)
+      clearStallRestart()
       reconnectCountRef.current = 0
       if (stallStartedRef.current !== null) {
         trace('stall-end', { ms: Date.now() - stallStartedRef.current })
@@ -1172,7 +1236,10 @@ export function VideoPlayer() {
           const backoff = Math.min(1000 * reconnectCountRef.current, 5000)
           const retryLabel = current.type === 'live' ? String(reconnectCountRef.current) : `${reconnectCountRef.current}/${maxRetries}`
           const expectedReconnectCount = reconnectCountRef.current
-          setError(t('player.errReconnecting', { retry: retryLabel }))
+          // A notice, not a failure: the kiosk closes a film whose player failed.
+          const notice = t('player.errReconnecting', { retry: retryLabel })
+          passingErrorRef.current = notice
+          setError(notice)
           setIsBuffering(true)
           const capturedCurrent = current
           setTimeout(() => {
@@ -1249,6 +1316,7 @@ export function VideoPlayer() {
     nativeAudioTracks?.addEventListener('change', syncNativeAudioTracks)
     video.textTracks.addEventListener('addtrack', onNativeSubtitleChange)
     return () => {
+      clearStallRestart()
       video.removeEventListener('timeupdate', onTimeUpdate)
       video.removeEventListener('durationchange', onDurationChange)
       video.removeEventListener('loadedmetadata', syncNativeAudioTracks)
@@ -1651,9 +1719,21 @@ export function VideoPlayer() {
     }
   }, [current, subtitleTracks, attachSubtitleTrack, detachSubtitleTrack])
 
+  // The list in state is this item's own once it has changed after the load began.
+  // Must stay above the effect that picks a track from it.
+  useEffect(() => { subtitleListStaleRef.current = false }, [subtitleTracks])
+
   // Pick the subtitle track: what was chosen for this title last time first, the
   // profile's language preference second.
+  //
+  // Never from the previous film's list. This effect also runs when `current`
+  // changes, before the old list is cleared, and it used to pick from it and fetch
+  // with the old film's offset: the proxy found no stream for that bucket and started
+  // an ffmpeg of its own, beside a film that has one connection to the provider. On
+  // Bion 2026-12-28 that made every resumed start take 12 to 16 s, and when its
+  // stream gave nothing for a minute the subtitles were switched off.
   useEffect(() => {
+    if (subtitleListStaleRef.current) return
     if (!subtitleTracks.length || activeSubtitleRef.current !== -1) return
     const remembered = titlePrefs.subtitleLang
     const wanted = remembered || preferredSubtitleLang
@@ -1716,8 +1796,11 @@ export function VideoPlayer() {
     })
     return () => clearPlayerBridge(video)
   }, [current])
+  // Not for the notice shown while the player reconnects by itself. It used to count:
+  // on the kiosk a film whose stream dropped was put away as failed a few seconds
+  // into a reconnect that would have brought it back.
   useEffect(() => {
-    if (error && videoRef.current) markPlayerFailed(videoRef.current)
+    if (error && error !== passingErrorRef.current && videoRef.current) markPlayerFailed(videoRef.current)
   }, [error])
 
   if (!current) return null

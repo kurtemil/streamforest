@@ -472,6 +472,53 @@ compositor). Its container lives in the `hemma` repo, `bio/kiosk/`, and opens
     playback id `sid` (`newPlaybackId` in `lib/transcode.ts`); the proxy records whose
     stream it killed, and before a premature-end retry or a live restart the player
     asks `GET /displaced`. Before this, two open players took turns taking it back.
+- **A lost response must not stop the film** (2026-12-28, Harry Potter on Bion, three
+  times in one film: "it buffers and never comes back until I close it and start it
+  again"). The `/transcode` response was cancelled from the browser's side of the
+  tunnel while ffmpeg and the provider were fine (cloudflared: `canceled by remote`;
+  twice during a pause, once in mid-play; why is not known). Chromium then asks for
+  the rest with `Range: bytes=N-`. The proxy answered with a new stream from `start`,
+  and Chromium read and threw away N bytes of it to get back to where it was: the
+  whole film so far, at the provider's pace. Since then:
+  - **The proxy refuses a resume by byte** (416 when `Range` starts above 0) and
+    leaves the running stream alone. Chromium raises `error` code 2, and the
+    player's reconnect asks for the rest by time. Measured in the rig below: the film
+    goes on about 6 s later.
+  - **"Reconnecting 1/3" is a notice, not a failure** (`passingErrorRef`). Any error
+    text marked the bridge as failed, and the kiosk puts a failed film away, so on
+    Bion every reconnect closed the film, live channels included.
+  - **A film that stands still for 15 s in the middle gets a new stream**
+    (`stall-restart` in the client log), for the connection that neither closes nor
+    delivers. Not at a stream's start, not while paused, three times at one place.
+  - **The proxy logs how every stream ended**: `the client closed the response …
+    after N s, M MB`, or `ffmpeg ended by itself`. Read it beside cloudflared's
+    journal (`journalctl -u cloudflared`), which says which side cancelled.
+  - **Deploy the page before the proxy** when both change like this: the old page
+    with the new proxy closes the film on the kiosk instead of hanging.
+- **Subtitles on a playing film** (same evening: "they lag, by a different amount
+  each time"). Three faults, all in how the cues reach the screen:
+  - Parsed cues were put in state twenty at a time. A playing film's cues come from
+    its own stream, one at a time and a little ahead of the picture, so a line waited
+    for nineteen more and showed late or never. Now within 250 ms (`SUBTITLE_PUSH_MS`).
+    In the rig: 2 of 33 lines on time before, 99 of 99 after.
+  - The effect that picks the subtitle track ran on the previous film's list and
+    offset when `current` changed (the audio effect's old fault, see above), so the
+    request named a bucket with no stream, the proxy started an ffmpeg of its own
+    beside the film, and the two shared one provider connection. Guarded by
+    `subtitleListStaleRef`. The proxy also serves the film's live stream whatever
+    bucket is asked for, and waits for a `/transcode` that is still looking up its
+    keyframe (`pendingTranscodes`).
+  - The keyframe lookup read ten seconds of film (7–11 s, timeout 8: four of seven
+    timed out that evening, and the offset was then a guess up to one keyframe
+    interval out), and it was wrong when a keyframe lay on the second itself: ffmpeg
+    seeks 0.13 s early when the video has B-frames. `lookupKeyframe` now runs the
+    stream's own `-ss` for one packet (`-f framecrc`): 0.2 s, and right by
+    construction. A resumed film starts in about 4 s instead of 12–16.
+  - **The rig** that found these is not in the repo: a test film with a cue every
+    three seconds that names its own time (`T=41`), a throttled origin, a TCP relay
+    that cuts `/transcode` on command, this proxy, and Edge through Playwright
+    (`channel: 'msedge'`; Playwright's own Chromium has no H.264) running
+    `/?kiosk=bion` with `/api` mocked as in `e2e/kiosk-iptv.spec.ts`.
 - **Seeking a paused IPTV film starts it again** on the kiosk, because VideoPlayer's
   `seekTo` restarts the transcode and plays. Known, not fixed.
 - **The remote** (`components/bion/BionRemote.tsx`) floats above the tab bar while

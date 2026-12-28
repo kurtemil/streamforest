@@ -234,11 +234,24 @@ function holdProviderConnection(proc, sid) {
 
 const isRunning = (proc) => proc.exitCode === null && proc.signalCode === null
 
-// Where a copy-mode stream really starts: ffmpeg's -ss with -c copy begins at the
-// keyframe before `start`, and the player needs that keyframe as its offset. The
-// lookup is an ffprobe on the provider, so it must not run beside the film: the
-// player's GET /keyframe and the /transcode that needs it share one lookup, and the
-// stream starts when it is done. `start` is in whole seconds, as the player sends it.
+// Where a copy-mode stream really starts: ffmpeg's -ss with -c copy begins at a
+// keyframe before `start`, and the player needs that keyframe as its offset, or the
+// subtitles are out by the difference for the whole stream. The lookup reads the
+// provider, so it must not run beside the film: the player's GET /keyframe and the
+// /transcode that needs it share one lookup, and the stream starts when it is done.
+// `start` is in whole seconds, as the player sends it.
+//
+// The lookup is the stream's own first packet: the same ffmpeg with the same -ss,
+// stopped after one video packet, whose timestamp says how far before `start` it
+// begins. Until 2026-12-29 an ffprobe read ten seconds of packets and took the last
+// keyframe at or before `start`, which was wrong and slow:
+//  - ffmpeg seeks 0.13 s before -ss when the video has B-frames, so a keyframe on
+//    the second itself is not where the stream starts; the one before it is, and the
+//    subtitles were a whole keyframe interval early.
+//  - Ten seconds of film through a provider that sends little faster than the film
+//    plays took 7 to 11 s, against a timeout of 8. On Bion 2026-12-28 four lookups
+//    of seven timed out, each one 8 s of waiting and then an offset that was a guess.
+// This one reads a single packet: 250 ms against a throttled origin.
 const keyframeLookups = new Map() // `${target}|${start}` → { promise, at }
 const KEYFRAME_KEEP_MS = 10 * 60_000
 
@@ -249,16 +262,17 @@ function lookupKeyframe(target, start) {
   const known = keyframeLookups.get(key)
   if (known) return known.promise
   const promise = new Promise((resolve) => {
-    const lookback = Math.max(0, start - 10)
-    const ff = spawn(FFPROBE_PATH, [
-      '-v', 'error',
-      '-select_streams', 'v:0',
-      '-show_entries', 'packet=pts_time,flags',
-      '-read_intervals', `${lookback.toFixed(3)}%${(start + 0.5).toFixed(3)}`,
-      '-of', 'json',
+    // No -copyts: the timestamps then count from `start`, whatever time the file
+    // itself begins at, and the first packet's is zero or a little less.
+    const ff = spawn(FFMPEG_PATH, [
+      '-hide_banner', '-v', 'error',
+      '-ss', String(start),
       ...PROVIDER_RECONNECT,
-      provider.resolve(target),
+      '-i', provider.resolve(target),
+      '-map', '0:v:0', '-c', 'copy', '-frames:v', '1',
+      '-f', 'framecrc', 'pipe:1',
     ], { stdio: ['ignore', 'pipe', 'ignore'] })
+    const startedAt = Date.now()
     let out = ''
     let timedOut = false
     // A lookup that failed is not kept: the next one may well get through.
@@ -273,23 +287,28 @@ function lookupKeyframe(target, start) {
     ff.on('close', () => {
       clearTimeout(timeout)
       if (timedOut) return fallBack()
-      try {
-        const data = JSON.parse(out)
-        const candidates = (data?.packets ?? [])
-          .filter(p => typeof p.pts_time === 'string' && p.flags?.includes('K'))
-          .map(p => Number(p.pts_time))
-          .filter(t => Number.isFinite(t) && t <= start + 0.1)
-        const keyframe = candidates.length > 0 ? candidates[candidates.length - 1] : start
-        process.stderr.write(`[keyframe] start=${start} → keyframe=${keyframe.toFixed(3)} (${candidates.length} candidates)\n`)
-        if (candidates.length > 0) resolve(keyframe)
-        else fallBack()
-      } catch {
-        fallBack()
+      const keyframe = keyframeFromFramecrc(out, start)
+      if (keyframe === null) {
+        process.stderr.write(`[keyframe] start=${start} — no packet, falling back\n`)
+        return fallBack()
       }
+      process.stderr.write(`[keyframe] start=${start} → keyframe=${keyframe.toFixed(3)} (${Date.now() - startedAt} ms)\n`)
+      resolve(keyframe)
     })
   })
   keyframeLookups.set(key, { promise, at: now })
   return promise
+}
+
+// framecrc output: "#tb 0: 1/1000" and then "0, dts, pts, duration, size, crc".
+// Null when it holds no packet, or one that cannot be where a stream starts.
+function keyframeFromFramecrc(out, start) {
+  const tb = /^#tb 0: (\d+)\/(\d+)/m.exec(out)
+  const packet = /^0,\s*-?\d+,\s*(-?\d+),/m.exec(out)
+  if (!tb || !packet) return null
+  const before = (Number(packet[1]) * Number(tb[1])) / Number(tb[2])
+  if (!Number.isFinite(before) || before > 0.5 || before < -120) return null
+  return Math.max(0, start + before)
 }
 
 function hostAllowed(targetUrl) {
@@ -321,16 +340,41 @@ function parseTargetUrl(reqUrl, res) {
   return target
 }
 
-function handleTranscode(reqUrl, res) {
+// Films whose /transcode is waiting for its keyframe lookup: target → how many. A
+// subtitle request that comes meanwhile waits for the stream instead of starting an
+// ffmpeg of its own beside it (see handleSubtitle).
+const pendingTranscodes = new Map()
+
+function handleTranscode(req, reqUrl, res) {
   const target = parseTargetUrl(reqUrl, res)
   if (!target) return
-  // A copy-mode resume waits for its keyframe lookup, so that ffprobe and ffmpeg do
-  // not hold the provider at the same time (see lookupKeyframe).
+  // A browser that lost the response asks for the rest of it, `Range: bytes=N-`. The
+  // stream is made as it is sent and has no byte N to go back to. Answered with a new
+  // stream from `start`, Chromium read and threw away N bytes of it to get back to
+  // where it was: the whole film so far, at the provider's pace, with the picture
+  // standing on its spinner. That was "it buffers and never comes back" on Bion
+  // 2026-12-28, three times in one film, 3, 13 and 20 minutes in. 416 is the end of
+  // the file to Chromium: it plays what it has, fires `ended`, and the player asks
+  // for the rest by time (`premature-end`). The running stream is not touched.
+  const resumeByte = Number(/^bytes=(\d+)-/.exec(req.headers.range || '')?.[1] ?? 0)
+  if (resumeByte > 0) {
+    process.stderr.write(`[transcode] refused a resume at byte ${resumeByte} sid=${reqUrl.searchParams.get('sid') || '—'} — the player asks for the rest by time\n`)
+    res.writeHead(416, { 'Cache-Control': 'no-store' }).end()
+    return
+  }
+  // A copy-mode resume waits for its keyframe lookup, so that the lookup and the
+  // stream do not hold the provider at the same time (see lookupKeyframe).
   const resumeAt = Math.floor(Number(reqUrl.searchParams.get('start') || 0))
   if (reqUrl.searchParams.get('mode') === 'copy' && reqUrl.searchParams.get('live') !== '1' && resumeAt > 0) {
     let gone = false
     res.on('close', () => { gone = true })
-    lookupKeyframe(target, resumeAt).then(() => { if (!gone) startTranscode(reqUrl, res, target) })
+    pendingTranscodes.set(target, (pendingTranscodes.get(target) ?? 0) + 1)
+    lookupKeyframe(target, resumeAt).then(() => {
+      const left = (pendingTranscodes.get(target) ?? 1) - 1
+      if (left > 0) pendingTranscodes.set(target, left)
+      else pendingTranscodes.delete(target)
+      if (!gone) startTranscode(reqUrl, res, target)
+    })
     return
   }
   startTranscode(reqUrl, res, target)
@@ -434,7 +478,7 @@ function startTranscode(reqUrl, res, target) {
     for (const idx of subtitleIndices) {
       subtitleStreams.set(idx, { chunks: [], ended: false, readers: new Set() })
     }
-    activeTranscodes.set(transKey, { ff: null, subtitleStreams, alive: true })
+    activeTranscodes.set(transKey, { ff: null, subtitleStreams, alive: true, target, at: Date.now() })
     process.stderr.write(
       `[transcode] co-extracting subs indices=[${subtitleIndices}] transKey=${transKey.slice(0, 8)} start=${start}\n`,
     )
@@ -478,6 +522,12 @@ function startTranscode(reqUrl, res, target) {
 
   let headersSent = false
   let sawStderrError = false
+  // For the log line that says how a stream ended: who closed it, how far in.
+  const streamStartedAt = Date.now()
+  let bytesSent = 0
+  let ffmpegExit = null
+  ff.stdout.on('data', (chunk) => { bytesSent += chunk.length })
+  const streamLabel = () => `sid=${sid || '—'} start=${start} after ${Math.round((Date.now() - streamStartedAt) / 1000)} s, ${(bytesSent / 1048576).toFixed(1)} MB`
 
   // First-byte timeout: if ffmpeg never produces output (upstream stream hangs or
   // is unreachable), Cloudflare Tunnel's own ~30 s timeout would fire first and
@@ -526,6 +576,9 @@ function startTranscode(reqUrl, res, target) {
 
   ff.on('exit', (code, signal) => {
     clearTimeout(firstByteTimeout)
+    ffmpegExit = code ?? signal
+    // Killed means someone else ended it, and that line is written where it happened.
+    if (signal !== 'SIGKILL') process.stderr.write(`[transcode] ffmpeg ended by itself (${ffmpegExit}) ${streamLabel()}\n`)
     if (!headersSent) {
       headersSent = true
       const msg = sawStderrError ? 'Upstream fetch failed' : `ffmpeg exited ${code ?? signal}`
@@ -558,6 +611,10 @@ function startTranscode(reqUrl, res, target) {
   })
 
   const cleanup = () => {
+    // The response closed while ffmpeg still ran: the player closed the film or took
+    // a new stream, or the connection between them was lost. Which of them is in the
+    // client log; this line is what says that it was not ffmpeg or the provider.
+    if (ffmpegExit === null && !ff.killed) process.stderr.write(`[transcode] the client closed the response ${streamLabel()}\n`)
     if (!ff.killed) ff.kill('SIGKILL')
     if (subtitleIndices.length > 0) {
       const entry = activeTranscodes.get(transKey)
@@ -759,30 +816,48 @@ function handleSubtitle(reqUrl, res) {
   } catch { /* ENOENT */ }
 
   // 2. Active co-extraction pipe — stream directly from the in-memory buffer.
-  //    On seek, the subtitle request may arrive before the new transcode registers.
-  //    Poll for up to 3 s before falling back to standalone ffmpeg.
+  //    The film's own stream is the one to read from, whatever bucket the request
+  //    names: the account allows one connection, so an ffmpeg of its own beside the
+  //    film takes the film's. On Bion 2026-12-28 a request that named the previous
+  //    film's bucket, and one that came while the stream waited for its keyframe,
+  //    each started one; the keyframe lookups then timed out and the film took 12 to
+  //    16 s to start. So: the stream with this bucket, else the newest live stream of
+  //    this film, and wait for it while its /transcode is still on its way in (3 s)
+  //    or waiting for its keyframe (15 s).
   const transKey = createHash('sha1').update(`${target}|${seekBucket}`).digest('hex')
   let cancelled = false
   res.on('close', () => { cancelled = true })
 
-  const tryFollowOrFallback = (retriesLeft) => {
+  const findStream = () => {
+    const exact = activeTranscodes.get(transKey)
+    if (exact?.subtitleStreams?.has(index)) return exact
+    let newest = null
+    for (const entry of activeTranscodes.values()) {
+      if (entry.alive && entry.target === target && entry.subtitleStreams.has(index) && (!newest || entry.at > newest.at)) newest = entry
+    }
+    return newest
+  }
+
+  const askedAt = Date.now()
+  const tryFollowOrFallback = () => {
     if (cancelled) return
-    const activeEntry = activeTranscodes.get(transKey)
-    if (activeEntry && activeEntry.subtitleStreams?.has(index)) {
-      process.stderr.write(`[subtitle] PIPE active transcode index=${index} transKey=${transKey.slice(0, 8)}\n`)
+    const activeEntry = findStream()
+    if (activeEntry) {
+      process.stderr.write(`[subtitle] PIPE active transcode index=${index} transKey=${transKey.slice(0, 8)}${activeEntry === activeTranscodes.get(transKey) ? '' : ' (the film\'s stream, another bucket)'}\n`)
       streamFromSubtitleBuffer(activeEntry.subtitleStreams.get(index), res)
       return
     }
-    if (retriesLeft > 0) {
-      setTimeout(() => tryFollowOrFallback(retriesLeft - 1), 200)
+    const waited = Date.now() - askedAt
+    if (waited < 3000 || (pendingTranscodes.has(target) && waited < 15_000)) {
+      setTimeout(tryFollowOrFallback, 200)
       return
     }
-    // 3. Fallback: standalone extraction (only when no video transcode is competing).
+    // 3. Fallback: standalone extraction, for a film with no /transcode stream (HLS).
     process.stderr.write(`[subtitle] FALLBACK standalone index=${index} bucket=${seekBucket}\n`)
     startStandaloneSubtitle(target, index, vstart, seekTo, seekBucket, cacheFile, res)
   }
 
-  tryFollowOrFallback(15)
+  tryFollowOrFallback()
 }
 
 function startStandaloneSubtitle(target, index, vstart, seekTo, seekBucket, cacheFile, res) {
@@ -1350,7 +1425,7 @@ const server = http.createServer((req, res) => {
   }
 
   if (reqUrl.pathname === '/transcode') {
-    handleTranscode(reqUrl, res)
+    handleTranscode(req, reqUrl, res)
     return
   }
 
