@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { HomePlayer } from '@/components/player/HomePlayer'
+import { NativePlayer } from '@/components/player/NativePlayer'
 import { VideoPlayer } from '@/components/player/VideoPlayer'
 import { useHomeLibraryStore } from '@/stores/homeLibraryStore'
 import { usePlayerStore } from '@/stores/playerStore'
@@ -10,9 +11,11 @@ import { channelTitle } from '@/stores/bionStore'
 import { syncFromRemote } from '@/services/sync'
 import { clearProgress } from '@/services/db'
 import { backdropUrl } from '@/services/jellyfin'
+import { nativePlayerAvailable } from '@/services/nativePlayer'
 import { fromBionChannel, pollBion, putBionStatus, type BionCommand, type BionSource, type BionStatus } from '@/services/bion'
 import type { Channel } from '@/types'
 import { kioskDevice, kioskStartCursor } from '@/lib/kiosk'
+import { clearHold, holdExpired, isHeld, setHold } from '@/lib/kioskHold'
 import { getPlayerBridge, seekTarget, type PlayerBridge } from '@/lib/playerBridge'
 import { progressPercent } from '@/lib/progress'
 import { t, useLocale, useT, INTL_TAGS } from '@/lib/i18n'
@@ -27,12 +30,6 @@ const FAILED_SHOWN_MS = 12_000
 const ENDED_CLOSE_MS = 15_000
 /** How often an idle kiosk looks for a newer build. It has no service worker and is never reloaded by hand. */
 const UPDATE_CHECK_MS = 10 * 60_000
-/**
- * The longest a `hold` keeps a film still: a projector cooling down (~100 s), then
- * warming up (~25 s) and finding its input. Home Assistant normally sends `resume`
- * well before; this is for when it never does.
- */
-const HOLD_MS = 4 * 60_000
 /** What the phone is offered of a film's tracks, so the status stays small. */
 const MAX_TRACKS = 30
 const MAX_TRACK_NAME = 60
@@ -51,19 +48,22 @@ declare global {
 /** Which kiosk this page is, and so which queue it reads and which status it writes. */
 const DEVICE = kioskDevice()
 
-/**
- * Set while Home Assistant warms the projector up: every film that starts playing
- * is stopped at once and waits for `resume`. One kiosk, one hold, so it lives here.
- */
-let hold: { until: number } | null = null
 /** Set by a seek: the phone's scrubber should not jump back for want of a status. */
 let writeStatusNow = false
 
+/** Home Assistant warms the projector up: whatever plays is stopped, and so is whatever starts (lib/kioskHold.ts). */
 function holdFilm() {
-  hold = { until: Date.now() + HOLD_MS }
-  const video = getPlayerBridge()?.video
-  if (video && !video.paused) video.pause()
+  setHold()
+  const bridge = getPlayerBridge()
+  if (bridge && !bridge.paused()) bridge.pause()
 }
+
+/**
+ * Which player a film is given to. `mpv`: the one beside the page, on the kiosk that
+ * has it (the basement). `web`: the two in the page, everywhere else and whenever mpv's
+ * service does not answer.
+ */
+type Engine = 'mpv' | 'web'
 
 type Phase =
   | { state: 'idle' }
@@ -87,14 +87,13 @@ function currentFilm(): Film | null {
 function readLive(): Live | null {
   const bridge = getPlayerBridge()
   if (!bridge) return null
-  const v = bridge.video
-  const base = { position: bridge.position(), duration: bridge.duration(), live: bridge.live, ended: v.ended }
+  const base = { position: bridge.position(), duration: bridge.duration(), live: bridge.live, ended: bridge.ended() }
   if (bridge.failed) return { ...base, state: 'failed' }
-  if (hold) return { ...base, state: 'waiting' }
-  // Paused at zero is a film that has not started yet, not one somebody paused.
-  const state: Live['state'] = v.paused
-    ? (v.currentTime > 0 ? 'paused' : 'loading')
-    : (v.readyState >= 3 ? 'playing' : 'loading')
+  if (isHeld()) return { ...base, state: 'waiting' }
+  // Paused before anything was shown is a film that has not started yet, not one somebody paused.
+  const state: Live['state'] = bridge.paused()
+    ? (bridge.started() ? 'paused' : 'loading')
+    : (bridge.ready() ? 'playing' : 'loading')
   return { ...base, state }
 }
 
@@ -178,6 +177,7 @@ export function KioskApp() {
   const filmOpen = homeOpen || iptvOpen
   const [phase, setPhase] = useState<Phase>({ state: 'idle' })
   const [live, setLive] = useState<Live | null>(null)
+  const [engine, setEngine] = useState<Engine>('web')
   const phaseRef = useRef(phase)
   phaseRef.current = phase
 
@@ -204,14 +204,15 @@ export function KioskApp() {
   // A next episode replaces the player's bridge within ten seconds and resets this.
   useEffect(() => {
     if (!live?.ended) return
-    const timer = window.setTimeout(() => { if (getPlayerBridge()?.video.ended) closeBoth() }, ENDED_CLOSE_MS)
+    const timer = window.setTimeout(() => { if (getPlayerBridge()?.ended()) closeBoth() }, ENDED_CLOSE_MS)
     return () => window.clearTimeout(timer)
   }, [live?.ended])
 
   // While the projector warms up, a film that gets going is stopped on its first
-  // frame. `playing` does not bubble, so this listens on the way down.
+  // frame. `playing` does not bubble, so this listens on the way down. (mpv is told
+  // to start still, and kept still by its own player.)
   useEffect(() => {
-    const onPlaying = (e: Event) => { if (hold && e.target instanceof HTMLMediaElement) e.target.pause() }
+    const onPlaying = (e: Event) => { if (isHeld() && e.target instanceof HTMLMediaElement) e.target.pause() }
     document.addEventListener('playing', onPlaying, true)
     return () => document.removeEventListener('playing', onPlaying, true)
   }, [])
@@ -236,7 +237,7 @@ export function KioskApp() {
       ])
     }
 
-    const startHome = async (c: Extract<BionCommand, { type: 'play' }>, profile: Profile) => {
+    const startHome = async (c: Extract<BionCommand, { type: 'play' }>, profile: Profile, native: boolean) => {
       await become(profile, 'home')
       const home = useHomeLibraryStore.getState()
       await home.load(profile.id, profile.name)
@@ -244,10 +245,11 @@ export function KioskApp() {
       const item = fresh.status === 'ready' ? fresh.items.find((i) => i.id === c.itemId) : undefined
       if (!item) return setPhase({ state: 'failed', message: t('bion.notFound', { name: profile.name }) })
       setPhase({ state: 'loading', title: item.name, backdrop: backdropUrl(item) })
+      setEngine(native ? 'mpv' : 'web')
       fresh.play(item, { fromStart: c.fromStart })
     }
 
-    const startIptv = async (c: Extract<BionCommand, { type: 'play' }>, profile: Profile) => {
+    const startIptv = async (c: Extract<BionCommand, { type: 'play' }>, profile: Profile, native: boolean) => {
       setPhase({ state: 'loading' })
       await become(profile, 'iptv')
       let channel = (await channelFromPlay(c)) ?? undefined
@@ -261,6 +263,8 @@ export function KioskApp() {
       if (!channel) return setPhase({ state: 'failed', message: t('bion.notFound', { name: profile.name }) })
       if (c.fromStart) await clearProgress(profile.id, channel.id).catch(() => {})
       setPhase({ state: 'loading', title: channelTitle(channel) })
+      // Live channels stay in the page: nobody has tried one in mpv.
+      setEngine(native && channel.type !== 'live' ? 'mpv' : 'web')
       usePlayerStore.getState().play(channel)
     }
 
@@ -270,16 +274,19 @@ export function KioskApp() {
         if (!profile) return
         closeBoth()
         setPhase({ state: 'loading' })
-        return c.source === 'iptv' ? startIptv(c, profile) : startHome(c, profile)
+        // Asked before every film: a kiosk whose mpv is away plays in the page instead.
+        // Only the basement has one; the living room TV is not asked.
+        const native = DEVICE === 'bion' && await nativePlayerAvailable()
+        return c.source === 'iptv' ? startIptv(c, profile, native) : startHome(c, profile, native)
       }
-      if (c.type === 'stop') { hold = null; closeBoth(); return }
+      if (c.type === 'stop') { clearHold(); closeBoth(); return }
       if (c.type === 'hold') { holdFilm(); return }
       // From Home Assistant when the picture is up, or from the phone: start anyway.
-      if (c.type === 'resume') hold = null
+      if (c.type === 'resume') clearHold()
       const bridge = getPlayerBridge()
       if (!bridge) return
-      if (c.type === 'pause') bridge.video.pause()
-      if (c.type === 'resume') void bridge.video.play().catch(() => {})
+      if (c.type === 'pause') bridge.pause()
+      if (c.type === 'resume') bridge.play()
       if (c.type === 'seek' && !bridge.live) {
         bridge.seek(c.to !== undefined
           ? seekTarget(0, c.to, bridge.duration())
@@ -315,10 +322,7 @@ export function KioskApp() {
     let hostState = ''
     const timer = window.setInterval(() => {
       // A hold nobody lifted: the film starts, picture or not.
-      if (hold && Date.now() > hold.until) {
-        hold = null
-        void getPlayerBridge()?.video.play().catch(() => {})
-      }
+      if (holdExpired()) getPlayerBridge()?.play()
       const current = readLive()
       setLive((prev) => (prev && current && prev.state === current.state && prev.ended === current.ended &&
         Math.floor(prev.position) === Math.floor(current.position) ? prev : current))
@@ -384,10 +388,12 @@ export function KioskApp() {
   return (
     <div className="fixed inset-0 bg-black text-white cursor-none select-none overflow-hidden">
       {!film && phase.state !== 'loading' && <Idle message={phase.state === 'failed' ? phase.message : null} />}
-      <HomePlayer />
-      <VideoPlayer />
+      {engine === 'mpv'
+        // mpv's service did not take the film: the players in the page pick it up from the stores.
+        ? <NativePlayer onUnavailable={() => setEngine('web')} />
+        : <><HomePlayer /><VideoPlayer /></>}
       {showLoading && <Loading title={loadingTitle} backdrop={loadingBackdrop} />}
-      {film && live?.state === 'paused' && (
+      {film && live?.state === 'paused' && !live.ended && (
         <div className="fixed inset-x-0 bottom-0 z-[60] px-16 pb-14 pt-40 bg-gradient-to-t from-black/90 via-black/60 to-transparent">
           <p className="text-2xl text-white/60">{tr('bion.pausedLabel')}</p>
           <p className="mt-1 text-5xl font-semibold tracking-tight">{film.title}</p>

@@ -13,7 +13,7 @@ import { subtitleFont } from '@/lib/subtitleSize'
 import { SubtitleSizePicker } from '@/components/ui/SubtitleSizePicker'
 import { useLocale, useT } from '@/lib/i18n'
 import { isKiosk } from '@/lib/kiosk'
-import { clearPlayerBridge, markPlayerFailed, setPlayerBridge, type BridgeTracks } from '@/lib/playerBridge'
+import { clearPlayerBridge, markPlayerFailed, setPlayerBridge, videoTransport, type BridgeTracks } from '@/lib/playerBridge'
 import { playsHlsItself } from '@/lib/nativeHls'
 
 const REPORT_EVERY_MS = 10_000
@@ -107,7 +107,7 @@ export function HomePlayer() {
     const offset = parts.slice(0, cursor.part).reduce((sum, p) => sum + p.durationSec, 0)
     const total = parts.reduce((sum, p) => sum + p.durationSec, 0)
     setPlayerBridge({
-      video,
+      ...videoTransport(video),
       position: () => offset + video.currentTime,
       duration: () => total,
       seek: (to) => {

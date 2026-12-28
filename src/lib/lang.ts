@@ -30,6 +30,16 @@ export function canonicalLang(code: string | null | undefined): string | null {
 }
 
 /**
+ * The two- and three-letter codes a file may tag a language with: "sv" → sv, swe, sve.
+ * For a player that matches tags itself (mpv's `--alang`, on the kiosk).
+ */
+export function langCodes(wanted: string | null | undefined): string[] {
+  const code = canonicalLang(wanted)
+  if (!code) return []
+  return (ALIASES[code] ?? [code]).filter((name) => /^[a-z]{2,3}$/.test(name))
+}
+
+/**
  * Whether a track is in the wanted language: by its language tag, or failing
  * that by a language name in its title ("Svenska", "English SDH"), which is all
  * some files carry.

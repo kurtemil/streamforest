@@ -48,8 +48,9 @@ function proxyBase(): string | null {
 // dropped connection (`wasDisplaced`). Seeks and audio switches keep the id.
 let playbackId = ''
 
-export function newPlaybackId(): void {
+export function newPlaybackId(): string {
   playbackId = Math.random().toString(36).slice(2, 12)
+  return playbackId
 }
 
 /** Whether another film has taken this playback's provider connection. */

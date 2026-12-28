@@ -413,8 +413,11 @@ compositor). Its container lives in the `hemma` repo, `bio/kiosk/`, and opens
   kiosk's own playlist, fetched if it has none and once more if the id is missing.
   `e2e/kiosk-iptv.spec.ts` holds it.
   A missing source is `home`: what the first phones sent.
-- **Both players register in `lib/playerBridge.ts`**: the `<video>`, film-time
-  `position()` and `duration()`, `seek(to)` and `close()`. Film time is across the
+- **Every player registers in `lib/playerBridge.ts`**: `pause()`, `play()`,
+  `paused()`, `started()`, `ready()`, `ended()` (`videoTransport(video)` gives those
+  for a `<video>`), film-time
+  `position()` and `duration()`, `seek(to)` and `close()`. The kiosk never touches
+  a `<video>` itself, because the basement's player has none (next point). Film time is across the
   parts of a split film (HomePlayer) and past the offset a transcoded stream starts
   at (VideoPlayer's `seekTo`, which restarts ffmpeg when the target is not
   buffered). `close()` is the player's own close, so the position is saved. Live
@@ -424,6 +427,39 @@ compositor). Its container lives in the `hemma` repo, `bio/kiosk/`, and opens
   The status carries them, at most 30 per list. On the kiosk neither player shows its controls,
   VideoPlayer's close does not `navigate(-1)` (there is nothing behind the kiosk),
   and an ended film with no next episode is put away after 15 s.
+- **The basement plays in mpv, not in the page** (since 2026-12-29; `NativePlayer`).
+  The page was the player too, and the film went provider → ffmpeg in the proxy →
+  Cloudflare → Chromium's `<video>`: that road gave "it buffers and never comes back"
+  and subtitles that fell behind (2026-12-28, below). mpv plays the file as it is: every
+  audio and subtitle track, a seek in a second and a half, subtitles drawn by the
+  player, no ffmpeg and no tunnel. Three parts:
+  - **The service**, `hemma/bio/kiosk/spelare.mjs`, runs in the kiosk container on
+    `127.0.0.1:8790` and starts one mpv per film in cage's Wayland session, on top of
+    the page. `GET /state`, `POST /play`, `/command`, `/stop`
+    (`services/nativePlayer.ts`; `PROTOCOL` must match on both sides). It only does
+    what it is told. Everything that is a rule lives here in `NativePlayer`: where the
+    profile left the film, languages, the next episode's countdown, what to do when the
+    stream is lost (`native-retry`, `stall-restart`, `displaced` in the client log),
+    Jellyfin's watch state, the parts of a split film.
+  - **The proxy's `/raw?url=&sid=`** (`transcode-proxy/raw.mjs`) is a byte pipe to the
+    provider with `Range` passed on. mpv reads through it and not from the provider
+    itself so that the proxy still owns the account's one connection
+    (`connection.mjs`: newest film wins, for `/transcode`, HLS and `/raw` alike). A
+    displaced `sid` gets **409** on `/raw`: mpv reconnects by itself, and would take
+    the connection back from the film that replaced it. Home films go straight to
+    Jellyfin (`getPlaybackSource(…, { file: true })`, the file as it lies on the disk).
+  - **`KioskApp` chooses per film** (`engine`): mpv when the service answers
+    `/state` on the `bion` kiosk, otherwise the players in the page, which are
+    unchanged and are what the living room TV always uses. Live channels stay in the
+    page: nobody has tried one in mpv. A service that does not take a film
+    (`onUnavailable`) hands it back to the page's players the same way.
+  mpv's window covers the page, so nothing the page draws shows during a film. What
+  should be said over the picture ("Pausad", "Projektorn startar", "Buffrar") is sent
+  to mpv as OSD text; the page shows before the first frame and after the last (the
+  next-episode countdown). The hold (`lib/kioskHold.ts`) starts mpv with `--pause`:
+  asked twice a second, it could not be stopped on its first frame the way a
+  `<video>` is. `e2e/kiosk-native.spec.ts` plays the service and holds the page's
+  side; `spelare.test.mjs` in hemma holds the service with a fake mpv.
 - **The kiosk's Chromium must not freeze hidden pages.** When the screen goes away
   (receiver swapped, 2026-10-20) the page counts as hidden, Chromium throttles and then
   freezes it, and the kiosk stopped polling for 2.7 hours. The flags that stop that are
@@ -459,7 +495,7 @@ compositor). Its container lives in the `hemma` repo, `bio/kiosk/`, and opens
   even when a page dies or a phone sleeps without saying goodbye. The probe is aborted
   with the film and its ffprobe killed with the request, and `/keyframe` is asked only
   in copy mode, where its answer is used. Since 2026-10-25:
-  - **HLS sessions are in newest-wins too** (`providerStreams` holds both kinds). A
+  - **HLS sessions are in newest-wins too** (`connection.mjs` holds both kinds, and `/raw`). A
     killed session has `exitCode` null like a running one, so reuse checks `isRunning`
     and a killed session starts afresh.
   - **A copy-mode resume waits for its keyframe.** `/transcode` and the player's

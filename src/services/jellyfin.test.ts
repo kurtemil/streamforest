@@ -176,8 +176,8 @@ describe('jellyfin client', () => {
     const clean = await getPlaybackSource({ token: 'tok', userId: 'u1' }, 'm1')
     expect(JSON.parse(String(calls[0].init.body))).toMatchObject({ MediaSourceId: 'm1', SubtitleStreamIndex: -1 })
     expect(clean.subtitles).toEqual([
-      { index: 2, lang: 'swe', title: undefined, text: true, url: `${JELLYFIN_URL}/Videos/m1/m1/Subtitles/2/0/Stream.vtt?ApiKey=tok`, forced: false, isDefault: true },
-      { index: 3, lang: 'nor', title: undefined, text: false, url: undefined, forced: false, isDefault: false },
+      { index: 2, lang: 'swe', title: undefined, text: true, url: `${JELLYFIN_URL}/Videos/m1/m1/Subtitles/2/0/Stream.vtt?ApiKey=tok`, forced: false, isDefault: true, external: false },
+      { index: 3, lang: 'nor', title: undefined, text: false, url: undefined, forced: false, isDefault: false, external: false },
     ])
     const burnt = await getPlaybackSource({ token: 'tok', userId: 'u1' }, 'm1', { burnIn: 3 })
     expect(JSON.parse(String(calls[1].init.body))).toMatchObject({ MediaSourceId: 'm1', SubtitleStreamIndex: 3 })

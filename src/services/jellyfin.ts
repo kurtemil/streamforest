@@ -50,6 +50,8 @@ export interface HomeSubtitle {
   url?: string
   forced: boolean
   isDefault: boolean
+  /** A file of its own beside the film, not a stream inside it. */
+  external?: boolean
 }
 
 export interface HomeItem {
@@ -427,7 +429,7 @@ const DEVICE_PROFILE = {
 
 interface RawStream {
   Type: string; Index: number; Language?: string; Title?: string; IsTextSubtitleStream?: boolean
-  DeliveryMethod?: string; DeliveryUrl?: string; IsForced?: boolean; IsDefault?: boolean
+  DeliveryMethod?: string; DeliveryUrl?: string; IsForced?: boolean; IsDefault?: boolean; IsExternal?: boolean
 }
 
 /**
@@ -438,8 +440,12 @@ interface RawStream {
  * The server only listens to a subtitle choice that comes with a `MediaSourceId`;
  * without one it silently picks the file's default stream. For a film in one
  * version the media source has the item's own id.
+ *
+ * `file`: the file as it lies on the disk, whatever it is. For mpv on the kiosk, which
+ * plays XviD and DTS as they are and draws picture subtitles itself, so nothing is
+ * transcoded and nothing burnt in.
  */
-export async function getPlaybackSource(session: JellyfinSession, itemId: string, opts: { burnIn?: number } = {}): Promise<PlaybackSource> {
+export async function getPlaybackSource(session: JellyfinSession, itemId: string, opts: { burnIn?: number; file?: boolean } = {}): Promise<PlaybackSource> {
   const ask = (mediaSourceId: string) => call<{
     PlaySessionId: string
     MediaSources: { Id: string; Container?: string; SupportsDirectPlay?: boolean; TranscodingUrl?: string; MediaStreams?: RawStream[] }[]
@@ -463,9 +469,10 @@ export async function getPlaybackSource(session: JellyfinSession, itemId: string
       : undefined,
     forced: Boolean(st.IsForced),
     isDefault: Boolean(st.IsDefault),
+    external: Boolean(st.IsExternal),
   }))
   const common = { itemId, mediaSourceId: ms.Id, playSessionId: r.PlaySessionId, subtitles, burntIn: opts.burnIn }
-  if (ms.TranscodingUrl) {
+  if (ms.TranscodingUrl && !opts.file) {
     // Use the URL as given: the HLS routes are hidden from the 12.x API description,
     // and building them by hand is how a client breaks on the next release.
     return { url: JELLYFIN_URL + ms.TranscodingUrl, hls: true, ...common }

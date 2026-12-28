@@ -6,7 +6,7 @@ import { usePlayerStore } from '@/stores/playerStore'
 import { usePlaylistStore } from '@/stores/playlistStore'
 import { saveProgress, getProgress, clearProgress, getTmdbMeta } from '@/services/db'
 import { isKiosk } from '@/lib/kiosk'
-import { clearPlayerBridge, markPlayerFailed, setPlayerBridge, type BridgeTracks } from '@/lib/playerBridge'
+import { clearPlayerBridge, markPlayerFailed, setPlayerBridge, videoTransport, type BridgeTracks } from '@/lib/playerBridge'
 import { posterUrl, tmdbCacheKey } from '@/services/tmdb'
 import { pushProgress, deleteRemoteProgress } from '@/services/sync'
 import { useProfileStore } from '@/stores/profileStore'
@@ -1784,7 +1784,7 @@ export function VideoPlayer() {
     if (!current || !video) return
     const live = current.type === 'live'
     setPlayerBridge({
-      video,
+      ...videoTransport(video),
       position: () => playbackOffsetRef.current + video.currentTime,
       duration: () => (live ? 0 : durationRef.current),
       seek: (to) => seekToRef.current(to),

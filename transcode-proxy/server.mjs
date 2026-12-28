@@ -6,6 +6,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import { createProviderFailover } from './provider.mjs'
+import { createProviderConnection } from './connection.mjs'
+import { createRawHandler } from './raw.mjs'
 
 const PORT = Number(process.env.PORT) || 8787
 // iptv.krutofv.se is our DNS-only name for the provider's IP (src/lib/provider.ts),
@@ -197,40 +199,16 @@ setInterval(() => {
 // SubStream: { chunks: Buffer[], ended: bool, readers: Set<ServerResponse> }
 const activeTranscodes = new Map()
 
-// The ffmpegs that read a film from the provider: /transcode streams and HLS
-// sessions. Every allowed host is the provider under one name or another, and the
-// account allows one connection (PROVIDER_RECONNECT), so the newest film wins and the
-// older ones are killed. Two films that both stay open only starve each other: the
-// provider closes one, both reconnect, and on Bion 2026-10-24 the film that had
-// closed a minute earlier kept the next one from ever showing a frame. The player
-// lets go of a closed film, but a page that dies or a phone that sleeps never says
-// goodbye. Entries are { proc, sid }; `sid` is the player's playback id.
-const providerStreams = new Set()
-// Playback id → when another playback took its connection. The player that lost asks
-// GET /displaced before it fetches the rest, instead of taking the connection back:
-// two players that stayed open did that to each other for as long as both played.
-const displacedSids = new Map()
-const DISPLACED_KEEP_MS = 10 * 60_000
-
-function takeProviderConnection(sid) {
-  const now = Date.now()
-  for (const [s, at] of displacedSids) if (now - at > DISPLACED_KEEP_MS) displacedSids.delete(s)
-  for (const stream of providerStreams) {
-    if (stream.proc.exitCode !== null || stream.proc.signalCode !== null) continue
-    process.stderr.write('[provider] a newer film takes the connection — stopping the older one\n')
-    stream.proc.kill('SIGKILL')
-    // A seek or an audio switch replaces the playback's own stream; that is no loss.
-    if (stream.sid && stream.sid !== sid) displacedSids.set(stream.sid, now)
-  }
-  providerStreams.clear()
-  if (sid) displacedSids.delete(sid)
-}
-
-function holdProviderConnection(proc, sid) {
-  const stream = { proc, sid }
-  providerStreams.add(stream)
-  proc.on('exit', () => providerStreams.delete(stream))
-}
+// Who holds the provider's one connection: the ffmpegs that read a film (/transcode
+// streams and HLS sessions) and the responses that pass a film's bytes on (/raw). The
+// newest film wins; see connection.mjs.
+const connection = createProviderConnection()
+// The film's own bytes, for mpv on the kiosk; see raw.mjs.
+const handleRaw = createRawHandler({
+  connection,
+  resolve: (url) => provider.resolve(url),
+  onFailure: () => provider.reportFailure(),
+})
 
 const isRunning = (proc) => proc.exitCode === null && proc.signalCode === null
 
@@ -485,11 +463,11 @@ function startTranscode(reqUrl, res, target) {
   }
 
   const sid = reqUrl.searchParams.get('sid') || ''
-  takeProviderConnection(sid)
+  connection.take(sid)
   const ff = spawn(FFMPEG_PATH, args, {
     stdio: ['ignore', 'pipe', 'pipe', ...subtitlePipeEntries],
   })
-  holdProviderConnection(ff, sid)
+  connection.holdProcess(ff, sid)
 
   if (subtitleIndices.length > 0) {
     const entry = activeTranscodes.get(transKey)
@@ -1195,9 +1173,9 @@ function handleHlsStart(reqUrl, res) {
   // cwd it wrote init.mp4 next to the source tree, leaving every fMP4 segment in
   // the session unplayable because the playlist's EXT-X-MAP pointed at nothing.
   const sid = reqUrl.searchParams.get('sid') || ''
-  takeProviderConnection(sid)
+  connection.take(sid)
   const proc = spawn(FFMPEG_PATH, args, { stdio: ['ignore', 'ignore', 'pipe'], cwd: dir })
-  holdProviderConnection(proc, sid)
+  connection.holdProcess(proc, sid)
   proc.stderr.on('data', (d) => process.stderr.write(`[hls:${hash.slice(0, 8)}] ${d}`))
 
   const sess = { proc, dir, lastAccess: Date.now(), live }
@@ -1429,11 +1407,17 @@ const server = http.createServer((req, res) => {
     return
   }
 
-  // Whether a newer film took this playback's provider connection (see displacedSids).
+  // Whether a newer film took this playback's provider connection (see connection.mjs).
+  if (reqUrl.pathname === '/raw') {
+    const target = parseTargetUrl(reqUrl, res)
+    if (target) handleRaw(req, res, target, reqUrl.searchParams.get('sid') || '')
+    return
+  }
+
   if (reqUrl.pathname === '/displaced') {
     const sid = reqUrl.searchParams.get('sid') || ''
     res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
-      .end(JSON.stringify({ displaced: displacedSids.has(sid) }))
+      .end(JSON.stringify({ displaced: connection.isDisplaced(sid) }))
     return
   }
 
